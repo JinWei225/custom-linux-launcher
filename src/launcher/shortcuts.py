@@ -307,6 +307,67 @@ def check(config: Config, command: str | None = None) -> tuple[list[str], list[s
     return missing, clashes
 
 
+class ShortcutWatcher:
+    """Calls `on_change` when GNOME's shortcuts change outside the launcher.
+
+    The config is synced at startup and on every reload, but a clash can also go away
+    (or appear) in GNOME Settings: a custom shortcut edited or removed, a system shortcut
+    rebound. Without this the banner keeps reporting a clash that is already gone until
+    the launcher restarts. Changes are batched over `delay_ms`; our own writes trigger
+    one more sync, which then finds nothing to change.
+    """
+
+    def __init__(self, on_change, delay_ms: int = 500) -> None:
+        self._on_change = on_change
+        self._delay_ms = delay_ms
+        self._source = 0
+        self._schemas: list[Gio.Settings] = []
+        self._custom: dict[str, Gio.Settings] = {}
+        source = Gio.SettingsSchemaSource.get_default()
+        for schema_id in SYSTEM_SCHEMAS:  # includes media-keys, the list of custom paths
+            schema = source.lookup(schema_id, True)
+            if schema is not None:
+                self._schemas.append(self._watch(Gio.Settings.new(schema_id), schema))
+        self._track_custom()
+
+    def _watch(self, settings: Gio.Settings, schema: Gio.SettingsSchema) -> Gio.Settings:
+        settings.connect("changed", self._changed)
+        # GSettings only reports changes to keys that were read after connecting.
+        for key in schema.list_keys():
+            settings.get_value(key)
+        return settings
+
+    def _track_custom(self) -> None:
+        paths = set(Gio.Settings.new(MEDIA_KEYS).get_strv("custom-keybindings"))
+        for path in set(self._custom) - paths:
+            self._custom.pop(path).disconnect_by_func(self._changed)
+        source = Gio.SettingsSchemaSource.get_default()
+        schema = source.lookup(CUSTOM_SCHEMA, True)
+        for path in paths - set(self._custom):
+            custom = Gio.Settings.new_with_path(CUSTOM_SCHEMA, path)
+            self._custom[path] = self._watch(custom, schema)
+
+    def _changed(self, _settings: Gio.Settings, key: str) -> None:
+        if key == "custom-keybindings":
+            self._track_custom()
+        if self._source:
+            GLib.source_remove(self._source)
+        self._source = GLib.timeout_add(self._delay_ms, self._fire)
+
+    def _fire(self) -> bool:
+        self._source = 0
+        self._on_change()
+        return False
+
+    def stop(self) -> None:
+        if self._source:
+            GLib.source_remove(self._source)
+            self._source = 0
+        for settings in [*self._schemas, *self._custom.values()]:
+            settings.disconnect_by_func(self._changed)
+        self._schemas, self._custom = [], {}
+
+
 def _reset(custom: Gio.Settings) -> None:
     for key in ("name", "command", "binding"):
         custom.reset(key)

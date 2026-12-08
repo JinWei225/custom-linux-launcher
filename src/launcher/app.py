@@ -98,6 +98,9 @@ class LauncherApp(Adw.Application):
         self._rates: RatesCache | None = None
         self._file_watcher: FileWatcher | None = None
         self._keyboard_watcher: KeyboardWatcher | None = None
+        self._shortcut_watcher: shortcuts.ShortcutWatcher | None = None
+        # The banner's parts, kept apart so each can be refreshed on its own.
+        self._problems: dict[str, list[str]] = {"config": [], "shortcuts": [], "espanso": []}
         self._helper: Helper | None = None
         self._clips: ClipboardStore | None = None
         self._recorder: ClipboardRecorder | None = None
@@ -178,7 +181,8 @@ class LauncherApp(Adw.Application):
         apps.query("")  # load the app list now rather than on the first keystroke
 
         self.window = LauncherWindow(self, self._engine, self.config)
-        self.window.set_problems(problems + self._sync_shortcuts() + self._sync_espanso())
+        self._set_problems(problems, self._sync_shortcuts(), self._sync_espanso())
+        self._shortcut_watcher = shortcuts.ShortcutWatcher(self._on_gnome_shortcuts_changed)
         self.window.realize()  # pay the first-show setup cost at startup, not on first use
         self._add_actions()
         self._watch_config()
@@ -203,6 +207,8 @@ class LauncherApp(Adw.Application):
             self._file_watcher.shutdown()
         if self._keyboard_watcher is not None:
             self._keyboard_watcher.shutdown()
+        if self._shortcut_watcher is not None:
+            self._shortcut_watcher.stop()
         Adw.Application.do_shutdown(self)
 
     def do_activate(self) -> None:
@@ -268,7 +274,8 @@ class LauncherApp(Adw.Application):
             config, warnings = load_config(paths.config_file())
         except ConfigError as e:
             log.error("config error: %s", e)
-            self.window.set_problems([f"{e} (keeping previous settings)"])
+            self._problems["config"] = [f"{e} (keeping previous settings)"]
+            self._show_problems()
             return
         for w in warnings:
             log.warning("config: %s", w)
@@ -282,7 +289,7 @@ class LauncherApp(Adw.Application):
         self._prefetch_icons()
         self._file_watcher.configure(IndexSettings.from_config(config.files))
         self.window.apply_config(config)
-        self.window.set_problems(warnings + self._sync_shortcuts() + self._sync_espanso())
+        self._set_problems(warnings, self._sync_shortcuts(), self._sync_espanso())
         log.info("config reloaded")
 
     def open_config(self) -> None:
@@ -415,6 +422,21 @@ class LauncherApp(Adw.Application):
             log.exception("writing espanso's match file failed")
             return [f"could not update espanso's snippets: {e}"]
         return []
+
+    def _set_problems(self, config: list[str], hotkeys: list[str], espanso: list[str]) -> None:
+        self._problems = {"config": config, "shortcuts": hotkeys, "espanso": espanso}
+        self._show_problems()
+
+    def _show_problems(self) -> None:
+        self.window.set_problems([p for part in self._problems.values() for p in part])
+
+    def _on_gnome_shortcuts_changed(self) -> None:
+        """A shortcut changed in GNOME Settings: take keys that are free now, update the banner."""
+        problems = self._sync_shortcuts()
+        if problems != self._problems["shortcuts"]:
+            log.info("GNOME shortcuts changed; shortcut problems now: %s", problems or "none")
+        self._problems["shortcuts"] = problems
+        self._show_problems()
 
     def _sync_shortcuts(self) -> list[str]:
         """Register the config's hotkeys with GNOME; returns problems for the banner."""
